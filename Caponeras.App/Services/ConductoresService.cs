@@ -2,6 +2,8 @@
 using Caponeras.App.Helpers;
 using Caponeras.Data.Models;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.ChangeTracking;
+using Microsoft.EntityFrameworkCore.Storage;
 using NLog;
 using System.Diagnostics;
 
@@ -234,9 +236,17 @@ public class ConductoresService
         }
 
         fecha = fecha.Date;
-        await using var transaction = await _context.Database.BeginTransactionAsync();
+        var trackedBefore = _context.ChangeTracker.Entries()
+            .Select(entry => new TrackedEntitySnapshot(
+                entry.Entity,
+                entry.State,
+                entry.CurrentValues.Clone(),
+                entry.OriginalValues.Clone()))
+            .ToDictionary(snapshot => snapshot.Entity, ReferenceEqualityComparer.Instance);
+        IDbContextTransaction? transaction = null;
         try
         {
+            transaction = await _context.Database.BeginTransactionAsync();
             var parametros = await _context.Parametros.AsNoTracking().FirstOrDefaultAsync();
             if (parametros is null)
             {
@@ -315,10 +325,50 @@ public class ConductoresService
         catch (Exception e)
         {
             ErrorMessage = e.Message;
-            await transaction.RollbackAsync();
+            if (transaction is not null)
+            {
+                try
+                {
+                    await transaction.RollbackAsync();
+                }
+                catch (Exception rollbackError)
+                {
+                    _logger.Error(rollbackError, "No se pudo revertir la transacción del pago de cuota.");
+                }
+            }
+
+            RestoreTrackerAfterFailedPayment(trackedBefore);
             return false;
         }
+        finally
+        {
+            if (transaction is not null)
+                await transaction.DisposeAsync();
+        }
     }
+
+    private void RestoreTrackerAfterFailedPayment(
+        IReadOnlyDictionary<object, TrackedEntitySnapshot> trackedBefore)
+    {
+        foreach (var entry in _context.ChangeTracker.Entries().ToList())
+        {
+            if (!trackedBefore.TryGetValue(entry.Entity, out var snapshot))
+            {
+                entry.State = EntityState.Detached;
+                continue;
+            }
+
+            entry.CurrentValues.SetValues(snapshot.CurrentValues);
+            entry.OriginalValues.SetValues(snapshot.OriginalValues);
+            entry.State = snapshot.State;
+        }
+    }
+
+    private sealed record TrackedEntitySnapshot(
+        object Entity,
+        EntityState State,
+        PropertyValues CurrentValues,
+        PropertyValues OriginalValues);
 
     private async Task ActualizarCuota(decimal monto,
         string observaciones,
@@ -414,7 +464,7 @@ public class ConductoresService
         await _context.SaveChangesAsync();
         var detalle = new DetaMovimientosDto
         {
-            Fecha = DateTime.Now,
+            Fecha = fecha,
             Concepto = $"Pago de cuota de cadete {cadete.Nombre}",
             Idmovimiento = parametros.PagoCuotaCadete,
             ReferenciaTipo = ReferenciaMovimiento.CuotaCadete,

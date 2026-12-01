@@ -221,6 +221,17 @@ public class VehiculoService
         {
             _logger.Error(ex);
             ErrorMessage = ex.Message;
+            if (_context.Database.CurrentTransaction is { } transaction)
+            {
+                try
+                {
+                    await transaction.RollbackAsync();
+                }
+                catch (Exception rollbackError)
+                {
+                    _logger.Error(rollbackError, "No se pudo revertir la transacción de asignación de vehículo.");
+                }
+            }
             return false;
         }
     }
